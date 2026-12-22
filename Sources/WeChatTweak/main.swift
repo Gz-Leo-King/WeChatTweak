@@ -40,6 +40,9 @@ extension Tweak {
         @Flag(help: "Retain original messages and WeChat's native recall notice (supported builds only)")
         var revokeTip = false
 
+        @Flag(help: "Explicitly allow ad-hoc signed libraries for this app only; SIP, sandbox, and executable-memory permissions are unchanged")
+        var allowAdHocLibraries = false
+
         mutating func run() async throws {
             print("------ Version ------")
             let version = try await Command.version(app: options.app)
@@ -59,7 +62,7 @@ extension Tweak {
             // Static signature verification did not catch this build's launch-time library
             // validation failure. Keep read-only analysis available, but block installation
             // until a signing strategy has actually passed a launch test on a disposable copy.
-            guard dryRun || config.version != "270627" else {
+            guard dryRun || config.version != "270627" || allowAdHocLibraries else {
                 throw Error.unverifiedSigning
             }
 
@@ -77,7 +80,7 @@ extension Tweak {
 
             print("------ Resign ------")
             do {
-                try await Command.resign(app: options.app)
+                try await Command.resign(app: options.app, allowAdHocLibraries: allowAdHocLibraries)
             } catch {
                 if let backup {
                     throw Command.Error.modificationFailed(reason: error.localizedDescription, backup: backup.app)
@@ -115,7 +118,7 @@ struct Tweak: AsyncParsableCommand {
             case .unsupportedRevokeTip:
                 return "Native recall notices are not configured for this build; no files were changed"
             case .unverifiedSigning:
-                return "Installation for build 270627 is temporarily disabled: the current ad-hoc signature fails macOS library validation at launch. Only --dry-run is available. Restore an original app backup or reinstall official WeChat to recover. No files were changed."
+                return "Build 270627 cannot launch with the default ad-hoc signature. Installation requires explicitly authorizing the app-scoped library-validation exception with --allow-ad-hoc-libraries. --dry-run remains read-only. No files were changed."
             }
         }
     }

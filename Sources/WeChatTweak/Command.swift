@@ -61,7 +61,7 @@ struct Command {
         return backup
     }
 
-    static func resign(app: URL) async throws {
+    static func resign(app: URL, allowAdHocLibraries: Bool = false) async throws {
         // Sign each nested code object first, including dylibs in Resources (which --deep
         // overlooks). Keep sandbox/container/privacy permissions, but do not claim Tencent's
         // restricted signing identity with an ad-hoc signature. Never clear com.apple.cs.* xattrs:
@@ -69,7 +69,7 @@ struct Command {
         let profiles = try signingCandidates(in: app).compactMap { url -> (URL, Data?)? in
             let result = try capture(executable: "/usr/bin/codesign", arguments: ["-d", "--entitlements", "-", "--xml", url.path])
             guard result.status == 0 else { return nil }
-            return (url, try signingEntitlements(result.stdout))
+            return (url, try signingEntitlements(result.stdout, allowAdHocLibraries: allowAdHocLibraries))
         }
         guard profiles.contains(where: { $0.0.standardizedFileURL == app.standardizedFileURL }) else {
             throw Error.invalidInfoPlist
@@ -93,16 +93,25 @@ struct Command {
         try execute(executable: "/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", app.path])
     }
 
-    static func signingEntitlements(_ data: Data) throws -> Data? {
-        guard !data.isEmpty else { return nil }
-        guard var plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-            throw Error.invalidInfoPlist
+    static func signingEntitlements(_ data: Data, allowAdHocLibraries: Bool = false) throws -> Data? {
+        var plist: [String: Any]
+        if data.isEmpty {
+            guard allowAdHocLibraries else { return nil }
+            plist = [:]
+        } else {
+            guard let decoded = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                throw Error.invalidInfoPlist
+            }
+            plist = decoded
         }
         for key in Array(plist.keys) where key == "com.apple.application-identifier" || key.hasPrefix("com.apple.developer.") {
             plist.removeValue(forKey: key)
         }
-        // Preserve the existing security profile; do not add library-validation or
-        // unsigned-executable-memory exceptions merely to make re-signing succeed.
+        // Never add compatibility permissions silently. This one app-scoped exception
+        // requires the explicit CLI flag; unsigned-executable-memory stays unchanged.
+        if allowAdHocLibraries {
+            plist["com.apple.security.cs.disable-library-validation"] = true
+        }
         return try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
     }
 

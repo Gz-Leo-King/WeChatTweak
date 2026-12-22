@@ -150,6 +150,38 @@ struct PatcherTests {
         #expect(try Data(contentsOf: second.app.appendingPathComponent(path)).subdata(in: 256..<264) == Fixture.patch)
     }
 
+    @Test func libraryCompatibilityChangesOnlyTheExplicitlyAuthorizedControl() throws {
+        let input = try PropertyListSerialization.data(fromPropertyList: [
+            "com.apple.security.app-sandbox": true,
+            "com.apple.security.application-groups": ["5A4RE8SF68.com.tencent.xinWeChat"],
+            "com.apple.security.cs.allow-jit": true,
+            "com.apple.security.device.camera": true,
+        ], format: .xml, options: 0)
+        let normal = try #require(try Command.signingEntitlements(input))
+        let compatible = try #require(try Command.signingEntitlements(input, allowAdHocLibraries: true))
+        var expected = try #require(try PropertyListSerialization.propertyList(from: normal, format: nil) as? [String: Any])
+        let actual = try #require(try PropertyListSerialization.propertyList(from: compatible, format: nil) as? [String: Any])
+        expected["com.apple.security.cs.disable-library-validation"] = true
+        #expect(NSDictionary(dictionary: actual).isEqual(to: expected))
+        #expect(actual["com.apple.security.cs.allow-unsigned-executable-memory"] == nil)
+        #expect(actual["com.apple.security.app-sandbox"] as? Bool == true)
+    }
+
+    @Test func emptySigningProfileNeedsExplicitCompatibilityOptIn() throws {
+        #expect(try Command.signingEntitlements(Data()) == nil)
+        let output = try #require(try Command.signingEntitlements(Data(), allowAdHocLibraries: true))
+        let profile = try #require(try PropertyListSerialization.propertyList(from: output, format: nil) as? [String: Any])
+        #expect(profile.count == 1)
+        #expect(profile["com.apple.security.cs.disable-library-validation"] as? Bool == true)
+    }
+
+    @Test func compatibilityCLIFlagIsOffByDefault() throws {
+        let normal = try Tweak.Patch.parse([])
+        let compatible = try Tweak.Patch.parse(["--allow-ad-hoc-libraries"])
+        #expect(!normal.allowAdHocLibraries)
+        #expect(compatible.allowAdHocLibraries)
+    }
+
     @Test func currentConfigProvidesExclusiveRecallModes() async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let configs = try await Config.load(url: root.appendingPathComponent("config.json"))
