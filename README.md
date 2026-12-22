@@ -28,39 +28,43 @@ wechattweak patch
 wechattweak versions
 ```
 
+## 自动备份（本仓库源码版本）
+
+实际修改应用前，工具会自动执行：**补丁预校验 → 完整应用备份及校验 → 写入补丁 → 重签名**。
+不需要手动备份，也没有跳过备份的选项。备份失败或校验不通过时，不写补丁、不重签名。
+
+- 备份整个应用包，包括主程序、动态库、嵌套应用、资源和签名信息，不备份或修改聊天数据库。
+- 默认保存在应用所在目录的 `.wechattweak-backups` 下；每次运行创建独立目录，不覆盖已有备份。
+- 完整备份路径会打印到终端，备份目录附带原应用路径、构建号和时间记录。
+- 写入或重签名失败时，错误信息会给出本次修改前的完整备份路径；目前不会自动恢复。
+- `--dry-run` 只读检查，不创建备份、不修改应用。被禁用的构建也不会进入实际修改流程。
+
+此功能属于本仓库编译的工具，不代表 Homebrew 上游版本也包含。
+
 ## 本地适配：微信 4.2.1（270627 / Apple Silicon）
 
-本仓库已增加该构建的防撤回、多开和可选撤回提示。补丁目标是
-`Contents/Resources/wechat.dylib`，不是启动器 `Contents/MacOS/WeChat`。
-Homebrew 上游目前没有这份配置，必须使用本仓库编译的工具与本地配置。
+> **实际安装已暂停（2026-12-22）。** 当前补丁的字节验证和静态签名校验通过，
+> 但用户安装后微信启动被 DYLD 拒绝：ad-hoc 签名不能满足运行时库签名校验。
+> 本构建暂时只允许 `--dry-run`，不得将配置收录视为可用的完整适配。
+> 已安装的用户应先用原版备份或从 Mac App Store 重新安装官方微信恢复使用；
+> 只替换应用，不删除聊天数据目录，不关闭 SIP。
+
+补丁目标是 `Contents/Resources/wechat.dylib`，不是启动器
+`Contents/MacOS/WeChat`。当前只开放只读检查：
 
 ```bash
 swift build -c release
-
-# 查看版本；只读检查（可以在微信运行时执行）
 .build/release/wechattweak versions --config "$PWD/config.json"
 .build/release/wechattweak patch --revoke-tip --dry-run --config "$PWD/config.json"
-
-# 先用 ⌘Q 退出所有微信实例，并备份原应用
-BACKUP_DIR=$(mktemp -d "$HOME/WeChat-backup-270627.XXXXXX")
-ditto /Applications/WeChat.app "$BACKUP_DIR/WeChat.app"
-
-# 防撤回 + 微信原生撤回提示 + 多开
-sudo .build/release/wechattweak patch --revoke-tip --config "$PWD/config.json"
-
-# 打开第一个实例，再打开第二个实例
-open /Applications/WeChat.app
-open -n /Applications/WeChat.app
 ```
 
-- `--revoke-tip` 保留原消息并保留微信自带的撤回系统提示，不改写原消息正文。
-- 不加 `--revoke-tip` 为旧版的静默防撤回；两种模式互斥，可以重新打补丁切换。
-- 多开随该构建的补丁一起应用，不需要另外的菜单；新窗口中登录另一账号。
-- 当前仅适配 **arm64**；不要在 Intel / Rosetta 模式套用。该构建未适配阻止自动更新。
+- 补丁的目标是保留原消息和微信自带的撤回系统提示，以及客户端多开。
+- 两种撤回模式互斥：`--revoke-tip` 为原生提示模式，不加为静默模式。
+- 当前仅有 **arm64** 的字节级适配；不要在 Intel / Rosetta 模式套用。该构建未适配阻止自动更新。
+- 成功启动、真实私聊/群聊撤回、两个已登录实例同时运行均未验证。
 - 微信更新会覆盖补丁；升级后必须重新确认构建号，不能盲用旧地址。
-- 自动化/字节验证不能代替真实聊天测试。安装后请分别测试私聊、群聊撤回及第二个实例登录。
 
-定位证据、验证方法与限制见 [270627 适配说明](docs/wechat-270627.md)。
+定位证据、验证方法与失败记录见 [270627 适配说明](docs/wechat-270627.md)。
 
 ## 参考
 

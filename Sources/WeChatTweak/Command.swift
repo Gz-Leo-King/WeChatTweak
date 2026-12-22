@@ -11,6 +11,7 @@ struct Command {
         case invalidInfoPlist
         case binaryOutsideApp
         case executing(command: String, status: Int32, output: String)
+        case modificationFailed(reason: String, backup: URL)
 
         var errorDescription: String? {
             switch self {
@@ -20,6 +21,8 @@ struct Command {
                 return "Target binary resolves outside WeChat.app"
             case let .executing(command, status, output):
                 return "\(command) failed (exit \(status)): \(output)"
+            case let .modificationFailed(reason, backup):
+                return "Application modification failed: \(reason)\nVerified pre-modification backup: \(backup.path)\nRestore this complete app copy to recover its previous binaries and signatures. No automatic restore was performed."
             }
         }
     }
@@ -32,7 +35,8 @@ struct Command {
         return plist["CFBundleVersion"] as? String
     }
 
-    static func patch(app: URL, config: Config, dryRun: Bool = false) async throws {
+    @discardableResult
+    static func patch(app: URL, config: Config, dryRun: Bool = false, backupDirectory: URL? = nil) async throws -> AppBackup.Record? {
         guard !config.targets.isEmpty else { throw Patcher.Error.noArchMatched }
         let root = app.resolvingSymlinksInPath().standardizedFileURL
         let grouped = Dictionary(grouping: config.targets, by: \.binary)
@@ -42,10 +46,19 @@ struct Command {
             print("Target binary: \(path)")
             return try Patcher.prepare(binary: binary, entries: targets.flatMap { $0.entries })
         }
-        guard !dryRun else { return }
-        for plan in plans {
-            try Patcher.apply(plan)
+        guard !dryRun else { return nil }
+        print("------ Backup ------")
+        let backup = try AppBackup.create(app: root, version: config.version, directory: backupDirectory)
+        print("Verified full application backup: \(backup.app.path)")
+        print("------ Patch ------")
+        do {
+            for plan in plans {
+                try Patcher.apply(plan)
+            }
+        } catch {
+            throw Error.modificationFailed(reason: error.localizedDescription, backup: backup.app)
         }
+        return backup
     }
 
     static func resign(app: URL) async throws {

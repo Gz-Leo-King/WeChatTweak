@@ -56,8 +56,15 @@ extension Tweak {
             print("Matched build: \(config.version)")
             print("Recall mode: \(revokeTip ? "retain message + native recall notice" : "silent")")
 
-            print("------ Patch ------")
-            try await Command.patch(
+            // Static signature verification did not catch this build's launch-time library
+            // validation failure. Keep read-only analysis available, but block installation
+            // until a signing strategy has actually passed a launch test on a disposable copy.
+            guard dryRun || config.version != "270627" else {
+                throw Error.unverifiedSigning
+            }
+
+            print("------ Validate ------")
+            let backup = try await Command.patch(
                 app: options.app,
                 config: config,
                 dryRun: dryRun
@@ -69,9 +76,14 @@ extension Tweak {
             print("Done!")
 
             print("------ Resign ------")
-            try await Command.resign(
-                app: options.app
-            )
+            do {
+                try await Command.resign(app: options.app)
+            } catch {
+                if let backup {
+                    throw Command.Error.modificationFailed(reason: error.localizedDescription, backup: backup.app)
+                }
+                throw error
+            }
             print("Done!")
 
             Darwin.exit(EXIT_SUCCESS)
@@ -88,6 +100,7 @@ struct Tweak: AsyncParsableCommand {
         case invalidVersion
         case unsupportedVersion
         case unsupportedRevokeTip
+        case unverifiedSigning
 
         var errorDescription: String? {
             switch self {
@@ -101,6 +114,8 @@ struct Tweak: AsyncParsableCommand {
                 return "Unsupported WeChat version"
             case .unsupportedRevokeTip:
                 return "Native recall notices are not configured for this build; no files were changed"
+            case .unverifiedSigning:
+                return "Installation for build 270627 is temporarily disabled: the current ad-hoc signature fails macOS library validation at launch. Only --dry-run is available. Restore an original app backup or reinstall official WeChat to recover. No files were changed."
             }
         }
     }

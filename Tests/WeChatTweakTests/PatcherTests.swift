@@ -86,6 +86,70 @@ private enum Fixture {
 }
 
 struct PatcherTests {
+    @Test func actualPatchAutomaticallyBacksUpBeforeWriting() async throws {
+        let directory = try Fixture.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let app = directory.appendingPathComponent("WeChat.app", isDirectory: true)
+        let path = "Contents/Resources/wechat.dylib"
+        let binary = app.appendingPathComponent(path)
+        let before = Fixture.thin()
+        try Fixture.write(before, to: binary)
+        let config = try Fixture.config(targets: [Fixture.target(binary: path)])
+        let backup = try #require(try await Command.patch(app: app, config: config))
+        #expect(try Data(contentsOf: backup.app.appendingPathComponent(path)) == before)
+        #expect(try Data(contentsOf: binary).subdata(in: 256..<264) == Fixture.patch)
+        #expect(FileManager.default.fileExists(atPath: backup.directory.appendingPathComponent("backup.json").path))
+    }
+
+    @Test func backupFailurePreventsAllPatchWrites() async throws {
+        let directory = try Fixture.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let app = directory.appendingPathComponent("WeChat.app", isDirectory: true)
+        let path = "Contents/Resources/wechat.dylib"
+        let binary = app.appendingPathComponent(path)
+        let before = Fixture.thin()
+        try Fixture.write(before, to: binary)
+        let blockedRoot = directory.appendingPathComponent("Backups")
+        try Data("existing file must not be overwritten".utf8).write(to: blockedRoot)
+        let config = try Fixture.config(targets: [Fixture.target(binary: path)])
+        await #expect(throws: AppBackup.Error.self) {
+            try await Command.patch(app: app, config: config, backupDirectory: blockedRoot)
+        }
+        #expect(try Data(contentsOf: binary) == before)
+        #expect(try String(contentsOf: blockedRoot, encoding: .utf8) == "existing file must not be overwritten")
+    }
+
+    @Test func dryRunDoesNotCreateBackupOrModifyApp() async throws {
+        let directory = try Fixture.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let app = directory.appendingPathComponent("WeChat.app", isDirectory: true)
+        let path = "Contents/Resources/wechat.dylib"
+        let binary = app.appendingPathComponent(path)
+        let before = Fixture.thin()
+        try Fixture.write(before, to: binary)
+        let root = directory.appendingPathComponent("Backups", isDirectory: true)
+        let config = try Fixture.config(targets: [Fixture.target(binary: path)])
+        let backup = try await Command.patch(app: app, config: config, dryRun: true, backupDirectory: root)
+        #expect(backup == nil)
+        #expect(!FileManager.default.fileExists(atPath: root.path))
+        #expect(try Data(contentsOf: binary) == before)
+    }
+
+    @Test func repeatedPatchNeverOverwritesTheFirstPreModificationBackup() async throws {
+        let directory = try Fixture.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let app = directory.appendingPathComponent("WeChat.app", isDirectory: true)
+        let path = "Contents/Resources/wechat.dylib"
+        let before = Fixture.thin()
+        try Fixture.write(before, to: app.appendingPathComponent(path))
+        let config = try Fixture.config(targets: [Fixture.target(binary: path)])
+        let first = try #require(try await Command.patch(app: app, config: config))
+        let second = try #require(try await Command.patch(app: app, config: config))
+        #expect(first.directory != second.directory)
+        #expect(try Data(contentsOf: first.app.appendingPathComponent(path)) == before)
+        #expect(try Data(contentsOf: second.app.appendingPathComponent(path)).subdata(in: 256..<264) == Fixture.patch)
+    }
+
     @Test func currentConfigProvidesExclusiveRecallModes() async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let configs = try await Config.load(url: root.appendingPathComponent("config.json"))
