@@ -60,8 +60,9 @@ extension Tweak {
             print("Recall mode: \(revokeTip ? "retain message + native recall notice" : "silent")")
 
             // Static signature verification did not catch this build's launch-time library
-            // validation failure. Keep read-only analysis available, but block installation
-            // until a signing strategy has actually passed a launch test on a disposable copy.
+            // validation failure. Reject the default signature unless the app-scoped exception
+            // is explicitly authorized. This flag is consent, not proof of a passed launch test;
+            // a disposable copy must be launch-verified before modifying the installed app.
             guard dryRun || config.version != "270627" || allowAdHocLibraries else {
                 throw Error.unverifiedSigning
             }
