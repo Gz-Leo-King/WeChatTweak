@@ -27,11 +27,13 @@ struct Config: Decodable {
         let arch: Arch
         let addr: UInt64
         let asm: Data
+        let original: [Data]?
 
         private enum CodingKeys: CodingKey {
             case arch
             case addr
             case asm
+            case original
         }
 
         init(from decoder: any Decoder) throws {
@@ -50,7 +52,7 @@ struct Config: Decodable {
             }()
             self.asm = try {
                 let hex = try container.decode(String.self, forKey: .asm)
-                guard let value = Data(hex: hex) else {
+                guard let value = Data(hex: hex), !value.isEmpty else {
                     throw DecodingError.dataCorruptedError(
                         forKey: CodingKeys.asm,
                         in: container,
@@ -59,27 +61,66 @@ struct Config: Decodable {
                 }
                 return value
             }()
+            let patchLength = asm.count
+            self.original = try {
+                guard container.contains(.original), try !container.decodeNil(forKey: .original) else {
+                    return nil
+                }
+                let hexes: [String]
+                if let hex = try? container.decode(String.self, forKey: .original) {
+                    hexes = [hex]
+                } else {
+                    hexes = try container.decode([String].self, forKey: .original)
+                }
+                let values = hexes.compactMap { Data(hex: $0) }
+                guard !values.isEmpty, values.count == hexes.count,
+                      values.allSatisfy({ $0.count >= patchLength && $0.count == values[0].count }) else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: CodingKeys.original,
+                        in: container,
+                        debugDescription: "Entry.original must contain equal-length fingerprints covering Entry.asm"
+                    )
+                }
+                return values
+            }()
         }
     }
 
     struct Target: Decodable {
         let identifier: String
+        let binary: String
         let entries: [Entry]
 
         private enum CodingKeys: CodingKey {
             case identifier
+            case binary
             case entries
         }
 
         init(from decoder: any Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.identifier = try container.decode(String.self, forKey: .identifier)
+            self.binary = try container.decodeIfPresent(String.self, forKey: .binary) ?? "Contents/MacOS/WeChat"
+            let components = binary.split(separator: "/", omittingEmptySubsequences: false)
+            guard !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: CodingKeys.binary,
+                    in: container,
+                    debugDescription: "Target.binary must be a relative path inside WeChat.app"
+                )
+            }
             self.entries = try container.decode([Entry].self, forKey: .entries)
         }
     }
 
     let version: String
     let targets: [Target]
+
+    func selecting(revokeTip: Bool) -> Config {
+        Config(version: version, targets: targets.filter {
+            $0.identifier != (revokeTip ? "revoke" : "revoke-keeptip")
+        })
+    }
 
     static func load(url: URL) async throws -> [Config] {
         if url.isFileURL {

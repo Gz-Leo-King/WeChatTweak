@@ -5,53 +5,137 @@
 //
 
 import Foundation
-import ArgumentParser
 
 struct Command {
-    enum Error: @unchecked Sendable, LocalizedError {
-        case executing(command: String, error: NSDictionary)
+    enum Error: LocalizedError {
+        case invalidInfoPlist
+        case binaryOutsideApp
+        case executing(command: String, status: Int32, output: String)
 
         var errorDescription: String? {
             switch self {
-            case let .executing(command, error):
-                return "executing: \(command) error: \(error)"
+            case .invalidInfoPlist:
+                return "Invalid WeChat Info.plist"
+            case .binaryOutsideApp:
+                return "Target binary resolves outside WeChat.app"
+            case let .executing(command, status, output):
+                return "\(command) failed (exit \(status)): \(output)"
             }
         }
     }
 
     static func version(app: URL) async throws -> String? {
-        try await Command.execute(command: "defaults read \(app.appendingPathComponent("Contents/Info.plist").path) CFBundleVersion")
+        let data: Data = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
+        guard let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            throw Error.invalidInfoPlist
+        }
+        return plist["CFBundleVersion"] as? String
     }
 
-    static func patch(app: URL, config: Config) async throws {
-        try Patcher.patch(binary: app.appendingPathComponent("Contents/MacOS/WeChat"), config: config)
+    static func patch(app: URL, config: Config, dryRun: Bool = false) async throws {
+        guard !config.targets.isEmpty else { throw Patcher.Error.noArchMatched }
+        let root = app.resolvingSymlinksInPath().standardizedFileURL
+        let grouped = Dictionary(grouping: config.targets, by: \.binary)
+        let plans = try grouped.sorted(by: { $0.key < $1.key }).map { path, targets in
+            let binary = root.appendingPathComponent(path).resolvingSymlinksInPath().standardizedFileURL
+            guard binary.path.hasPrefix(root.path + "/") else { throw Error.binaryOutsideApp }
+            print("Target binary: \(path)")
+            return try Patcher.prepare(binary: binary, entries: targets.flatMap { $0.entries })
+        }
+        guard !dryRun else { return }
+        for plan in plans {
+            try Patcher.apply(plan)
+        }
     }
 
     static func resign(app: URL) async throws {
-        try await Command.execute(command: "codesign --remove-sign \(app.path)")
-        try await Command.execute(command: "codesign --force --deep --sign - \(app.path)")
-        try await Command.execute(command: "xattr -cr \(app.path)")
+        // Sign each nested code object first, including dylibs in Resources (which --deep
+        // overlooks). Keep sandbox/container/privacy permissions, but do not claim Tencent's
+        // restricted signing identity with an ad-hoc signature. Never clear com.apple.cs.* xattrs:
+        // XPlayer contains a signed JSON resource and would fail strict verification.
+        let profiles = try signingCandidates(in: app).compactMap { url -> (URL, Data?)? in
+            let result = try capture(executable: "/usr/bin/codesign", arguments: ["-d", "--entitlements", "-", "--xml", url.path])
+            guard result.status == 0 else { return nil }
+            return (url, try signingEntitlements(result.stdout))
+        }
+        guard profiles.contains(where: { $0.0.standardizedFileURL == app.standardizedFileURL }) else {
+            throw Error.invalidInfoPlist
+        }
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("WeChatTweak-sign-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        for (index, profile) in profiles.enumerated() {
+            let (url, entitlements) = profile
+            var arguments = ["--force", "--sign", "-", "--preserve-metadata=identifier,flags,runtime", "--generate-entitlement-der", "--timestamp=none"]
+            if let entitlements {
+                let file = temporary.appendingPathComponent("\(index).plist")
+                try entitlements.write(to: file)
+                arguments += ["--entitlements", file.path]
+                if ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 15, minorVersion: 0, patchVersion: 0)) {
+                    arguments.append("--force-library-entitlements")
+                }
+            }
+            try execute(executable: "/usr/bin/codesign", arguments: arguments + [url.path])
+        }
+        try execute(executable: "/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", app.path])
     }
 
-    @discardableResult
-    private static func execute(command: String) async throws -> String? {
-        guard let script = NSAppleScript(source: "do shell script \"\(command)\"") else {
-            throw Error.executing(
-                command: command,
-                error: ["error": "Create script failed."]
-            )
+    static func signingEntitlements(_ data: Data) throws -> Data? {
+        guard !data.isEmpty else { return nil }
+        guard var plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            throw Error.invalidInfoPlist
         }
+        for key in Array(plist.keys) where key == "com.apple.application-identifier" || key.hasPrefix("com.apple.developer.") {
+            plist.removeValue(forKey: key)
+        }
+        // Preserve the existing security profile; do not add library-validation or
+        // unsigned-executable-memory exceptions merely to make re-signing succeed.
+        return try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+    }
 
-        var error: NSDictionary?
-        let descriptor = script.executeAndReturnError(&error)
+    private static func signingCandidates(in app: URL) -> [URL] {
+        let bundles: Set<String> = ["app", "appex", "framework", "bundle", "plugin", "xpc", "service"]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        var candidates = [app]
+        if let enumerator = FileManager.default.enumerator(at: app, includingPropertiesForKeys: keys) {
+            for case let url as URL in enumerator {
+                guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isSymbolicLink != true,
+                      !url.lastPathComponent.contains(".cstemp") else { continue }
+                if values.isDirectory == true && bundles.contains(url.pathExtension.lowercased())
+                    || values.isRegularFile == true && (url.pathExtension == "dylib" || FileManager.default.isExecutableFile(atPath: url.path)) {
+                    candidates.append(url)
+                }
+            }
+        }
+        return candidates.sorted {
+            $0.pathComponents.count == $1.pathComponents.count
+                ? $0.path < $1.path : $0.pathComponents.count > $1.pathComponents.count
+        }
+    }
 
-        if let error = error {
+    private static func capture(executable: String, arguments: [String]) throws -> (status: Int32, stdout: Data, stderr: Data) {
+        let process = Process()
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        let errors = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, data, errors)
+    }
+
+    private static func execute(executable: String, arguments: [String]) throws {
+        let result = try capture(executable: executable, arguments: arguments)
+        guard result.status == 0 else {
             throw Error.executing(
-                command: command,
-                error: error
+                command: executable,
+                status: result.status,
+                output: String(decoding: result.stdout + result.stderr, as: UTF8.self)
             )
-        } else {
-            return descriptor.stringValue
         }
     }
 }

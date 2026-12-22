@@ -34,22 +34,38 @@ extension Tweak {
         @OptionGroup
         var options: Tweak.Options
 
+        @Flag(help: "Validate target addresses and original bytes without modifying or re-signing WeChat")
+        var dryRun = false
+
+        @Flag(help: "Retain original messages and WeChat's native recall notice (supported builds only)")
+        var revokeTip = false
+
         mutating func run() async throws {
             print("------ Version ------")
             let version = try await Command.version(app: options.app)
             print("WeChat version: \(version ?? "unknown")")
 
             print("------ Config ------")
-            guard let config = (try await Config.load(url: options.config)).first(where: { $0.version == version }) else {
+            guard let available = (try await Config.load(url: options.config)).first(where: { $0.version == version }) else {
                 throw Error.unsupportedVersion
             }
-            print("Matched config: \(config)")
+            if revokeTip && !available.targets.contains(where: { $0.identifier == "revoke-keeptip" }) {
+                throw Error.unsupportedRevokeTip
+            }
+            let config = available.selecting(revokeTip: revokeTip)
+            print("Matched build: \(config.version)")
+            print("Recall mode: \(revokeTip ? "retain message + native recall notice" : "silent")")
 
             print("------ Patch ------")
             try await Command.patch(
                 app: options.app,
-                config: config
+                config: config,
+                dryRun: dryRun
             )
+            if dryRun {
+                print("Validation passed. Dry run: no files or signatures were changed.")
+                Darwin.exit(EXIT_SUCCESS)
+            }
             print("Done!")
 
             print("------ Resign ------")
@@ -71,6 +87,7 @@ struct Tweak: AsyncParsableCommand {
         case invalidConfig
         case invalidVersion
         case unsupportedVersion
+        case unsupportedRevokeTip
 
         var errorDescription: String? {
             switch self {
@@ -82,6 +99,8 @@ struct Tweak: AsyncParsableCommand {
                 return "Invalid app version"
             case .unsupportedVersion:
                 return "Unsupported WeChat version"
+            case .unsupportedRevokeTip:
+                return "Native recall notices are not configured for this build; no files were changed"
             }
         }
     }
